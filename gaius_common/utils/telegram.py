@@ -26,6 +26,8 @@ import telegram
 from django.conf import settings
 from telegram import constants
 
+from gaius_common.utils.alerts import record_alert
+
 # Telegram caps a text message at 4096 chars. The constant moved between
 # python-telegram-bot majors (v13: ``MAX_MESSAGE_LENGTH``; v20+:
 # ``constants.MessageLimit.MAX_TEXT_LENGTH``), so resolve it defensively and
@@ -241,6 +243,7 @@ def _split_message(notify_message):
 
 
 def send_long_message_as_reply(bot, notify_message, chat_id, parse_mode):
+    record_alert(notify_message, topic=chat_id)
     # chat_id may be a Topic address ("<group>_<thread>"); split it so the first
     # message lands in the right forum topic. Follow-up chunks are replies and
     # inherit the thread automatically.
@@ -569,6 +572,22 @@ def _is_transient_network_error(exc):
 
 
 def send_telegram_notification(
+    bot=None, chat_id=None, message=None, parse_mode=None,
+    disable_web_page_preview=False, timeout=None, bot_class=None, alert=None,
+):
+    """Send a notification and record it. See :func:`_deliver` for delivery.
+
+    ``alert`` optionally describes it for the console: a dict with any of
+    ``source``, ``kind``, ``severity``, ``cname`` and ``domain``.
+    """
+    delivered = _deliver(
+        bot, chat_id, message, parse_mode, disable_web_page_preview, timeout, bot_class
+    )
+    record_alert(message, topic=chat_id, delivered=delivered, **(alert or {}))
+    return delivered
+
+
+def _deliver(
     bot=None, chat_id=None, message=None, parse_mode=None,
     disable_web_page_preview=False, timeout=None, bot_class=None,
 ):
