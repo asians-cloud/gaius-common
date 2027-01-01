@@ -546,7 +546,10 @@ SPECS = {
     N.CROWDSEC_UNBAN: AlertSpec("IP unbanned", "info", "crowdsec_bans", _NOTHING),
     N.CROWDSEC_REAPER: AlertSpec("CrowdSec cleanup", "info", "crowdsec_bans", _NOTHING),
     N.CROWDSEC_NODE_REGISTRATION: AlertSpec(
-        "Node registered with CrowdSec", "info", "crowdsec_bans", _NOTHING
+        "CrowdSec node registration failed",
+        "watch",
+        "crowdsec_bans",
+        "Check the node can reach the CrowdSec server, then register it again.",
     ),
 }
 
