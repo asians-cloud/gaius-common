@@ -4,13 +4,27 @@ Sending a Telegram notification records it automatically. The domain service
 stores it (task ``domain.record_alert``). Recording never delays or breaks the
 alert itself: it is queued from its own thread, and any failure is logged and
 dropped.
+
+New call sites use :func:`send_alert` with a name from :mod:`.alert_names`.
 """
 
+import json
 import logging
 import os
 import re
 import socket
 import threading
+
+from gaius_common.utils.alert_names import SPECS, AlertName
+
+__all__ = [
+    "AlertName",
+    "SPECS",
+    "alert_fields",
+    "record_alert",
+    "send_alert",
+    "source_name",
+]
 
 logger = logging.getLogger("gaius.alerts")
 
@@ -45,8 +59,131 @@ def _publish(app, kwargs):
         _in_flight.release()
 
 
+def _listed(value):
+    """One value or several, as a sorted list without repeats or blanks."""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
+        value = [value]
+    return sorted({str(item) for item in value if item not in (None, "")})
+
+
+def _plain(value):
+    """``value`` as it will survive the broker's JSON."""
+    try:
+        return json.loads(json.dumps(value, default=str))
+    except (TypeError, ValueError, RecursionError):
+        return {"text": str(value)[:MAX_LENGTH]}
+
+
+def alert_fields(
+    name,
+    *,
+    cname=None,
+    domain=None,
+    cluster=None,
+    node=None,
+    metrics=None,
+    resolved=False,
+    details=None,
+):
+    """What to record about one alert, for ``record_alert(**fields)``.
+
+    For services that send to Telegram their own way. Everything but ``name`` is
+    optional. ``cname``, ``domain``, ``cluster`` and ``node`` take one value or a
+    list. ``metrics`` takes a dict or a list of dicts, each with any of
+    ``metric``, ``value``, ``threshold`` and ``unit``. Never raises.
+    """
+    try:
+        fields = {"name": str(getattr(name, "value", name))}
+        spec = SPECS.get(name)
+        if spec:
+            fields.update(
+                title=spec.title,
+                level=spec.level,
+                hint=spec.hint,
+                lasting=spec.lasting,
+            )
+        subjects = dict(cname=cname, domain=domain, cluster=cluster, node=node)
+        for key, value in subjects.items():
+            found = _listed(value)
+            if found:
+                fields[key] = found
+        if metrics:
+            fields["metrics"] = _plain(
+                [metrics] if isinstance(metrics, dict) else list(metrics)
+            )
+        if resolved:
+            fields["resolved"] = True
+        if details:
+            fields["details"] = _plain(details)
+        return fields
+    except Exception as error:  # noqa: BLE001 - alerting must carry on
+        logger.warning("alert details dropped: %s", type(error).__name__)
+        return {"name": str(getattr(name, "value", name))}
+
+
+def send_alert(
+    name,
+    content,
+    *,
+    cname=None,
+    domain=None,
+    cluster=None,
+    node=None,
+    metrics=None,
+    resolved=False,
+    details=None,
+    bot=None,
+    chat_id=None,
+    parse_mode=None,
+    disable_web_page_preview=False,
+    timeout=None,
+    long=False,
+):
+    """Send ``content`` to Telegram and record it under ``name``.
+
+    It goes to the name's topic unless ``chat_id`` says otherwise. ``long`` sends
+    a long text as a message and replies to it. The other arguments are those of
+    :func:`alert_fields` and ``send_telegram_notification``.
+    """
+    # Imported here: telegram imports this module.
+    from gaius_common.utils import telegram
+
+    fields = alert_fields(
+        name,
+        cname=cname,
+        domain=domain,
+        cluster=cluster,
+        node=node,
+        metrics=metrics,
+        resolved=resolved,
+        details=details,
+    )
+    if chat_id is None:
+        chat_id = telegram.topic_of(name)
+    if long:
+        telegram.send_long_message_as_reply(
+            bot or telegram.bot_for(chat_id),
+            content,
+            chat_id,
+            parse_mode,
+            alert=fields,
+        )
+        return True
+    return telegram.send_telegram_notification(
+        bot,
+        chat_id,
+        content,
+        parse_mode,
+        disable_web_page_preview,
+        timeout,
+        alert=fields,
+    )
+
+
 def record_alert(message, topic="", delivered=True, **fields):
-    """Optional ``fields``: source, kind, severity, cname, domain."""
+    """Optional ``fields``: source, kind, severity, and those of :func:`alert_fields`."""
     if os.environ.get("ALERT_RECORD", "1") == "0":
         return
     try:

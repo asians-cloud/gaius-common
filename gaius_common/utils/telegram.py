@@ -26,7 +26,8 @@ import telegram
 from django.conf import settings
 from telegram import constants
 
-from gaius_common.utils.alerts import record_alert
+from gaius_common.utils.alert_names import SPECS, AlertName
+from gaius_common.utils.alerts import alert_fields, record_alert
 
 # Telegram caps a text message at 4096 chars. The constant moved between
 # python-telegram-bot majors (v13: ``MAX_MESSAGE_LENGTH``; v20+:
@@ -111,6 +112,16 @@ class Topic:
     CDN = _topic(3792)
     SA_OPERATIONS = _topic(3793)
     TOOLS = _topic(3794)
+
+    # Topics only some services use.
+    HOST_INFO = _topic(192)
+    NCCK_MONITOR = _topic(418195)
+
+
+def topic_of(name):
+    """Where an alert of this name goes unless the sender says otherwise."""
+    spec = SPECS.get(name)
+    return getattr(Topic, spec.topic.upper()) if spec else Topic.APP_ERRORS
 
 
 # --- python-telegram-bot v13/v20 compatibility ------------------------------
@@ -242,8 +253,8 @@ def _split_message(notify_message):
     return sub_msgs
 
 
-def send_long_message_as_reply(bot, notify_message, chat_id, parse_mode):
-    record_alert(notify_message, topic=chat_id)
+def send_long_message_as_reply(bot, notify_message, chat_id, parse_mode, alert=None):
+    record_alert(notify_message, topic=chat_id, **(alert or {}))
     # chat_id may be a Topic address ("<group>_<thread>"); split it so the first
     # message lands in the right forum topic. Follow-up chunks are replies and
     # inherit the thread automatically.
@@ -439,6 +450,7 @@ _TOPIC_CLASS = {
     3784: "report", 3788: "report", 3790: "report",
     3782: "service", 3785: "service", 3792: "service", 3793: "service",
     3783: "alert", 3786: "alert", 3787: "alert", 3791: "alert", 192: "alert",
+    418195: "alert",
     3789: "crowdsec",
 }
 
@@ -578,7 +590,8 @@ def send_telegram_notification(
     """Send a notification and record it. See :func:`_deliver` for delivery.
 
     ``alert`` optionally describes it for the console: a dict with any of
-    ``source``, ``kind``, ``severity``, ``cname`` and ``domain``.
+    ``source``, ``kind`` and ``severity``, or one made by ``alert_fields``.
+    New call sites use ``alerts.send_alert`` instead.
     """
     delivered = _deliver(
         bot, chat_id, message, parse_mode, disable_web_page_preview, timeout, bot_class
@@ -738,11 +751,17 @@ class TelegramLogHandler(logging.Handler):
                     f"\n\n(+{suppressed} similar suppressed in the last "
                     f"{self.throttle_seconds}s)"
                 )
+            name = (
+                AlertName.APP_CRITICAL
+                if record.levelno >= logging.CRITICAL
+                else AlertName.APP_ERROR
+            )
             send_telegram_notification(
                 legacy,
                 self.chat_id,
                 text,
                 parse_mode=None,
+                alert=alert_fields(name),
             )
         except Exception:
             # A logging handler must never raise.
