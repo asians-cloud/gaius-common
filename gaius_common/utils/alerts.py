@@ -2,19 +2,23 @@
 
 Sending a Telegram notification records it automatically. The domain service
 stores it (task ``domain.record_alert``). Recording never delays or breaks the
-alert itself: any failure here is logged and dropped.
+alert itself: it is queued from its own thread, and any failure is logged and
+dropped.
 """
 
 import logging
 import os
 import re
 import socket
+import threading
 
 logger = logging.getLogger("gaius.alerts")
 
 RECORD_TASK = "domain.record_alert"
 RECORD_QUEUE = "domain"
 MAX_LENGTH = 4000
+# Publishes in flight at once. Past this the broker is stuck, and records are dropped.
+_in_flight = threading.BoundedSemaphore(50)
 
 
 def source_name():
@@ -23,6 +27,21 @@ def source_name():
     if name:
         return name
     return re.sub(r"(-[a-z0-9]{8,10})?-[a-z0-9]{5}$", "", socket.gethostname())
+
+
+def _publish(app, kwargs):
+    try:
+        app.send_task(
+            RECORD_TASK,
+            kwargs=kwargs,
+            queue=RECORD_QUEUE,
+            retry=False,
+            ignore_result=True,
+        )
+    except Exception as error:  # noqa: BLE001
+        logger.warning("alert not recorded: %s", type(error).__name__)
+    finally:
+        _in_flight.release()
 
 
 def record_alert(message, topic="", delivered=True, **fields):
@@ -35,18 +54,22 @@ def record_alert(message, topic="", delivered=True, **fields):
         # An unconfigured app would sit trying to reach a default broker.
         if not current_app.conf.broker_url:
             return
-        current_app.send_task(
-            RECORD_TASK,
-            kwargs={
-                "source": source_name(),
-                **fields,
-                "topic": str(topic or ""),
-                "message": str(message or "")[:MAX_LENGTH],
-                "delivered": bool(delivered),
-            },
-            queue=RECORD_QUEUE,
-            retry=False,
-            ignore_result=True,
+        kwargs = {
+            "source": source_name(),
+            **fields,
+            "topic": str(topic or ""),
+            "message": str(message or "")[:MAX_LENGTH],
+            "delivered": bool(delivered),
+        }
+        # The app is resolved here: another thread may not see the current one.
+        # Not a daemon, so a short script still sends it before exiting.
+        if not _in_flight.acquire(blocking=False):
+            logger.warning("alert not recorded: broker is not keeping up")
+            return
+        thread = threading.Thread(
+            target=_publish, args=(current_app._get_current_object(), kwargs)
         )
+        thread.start()
+        return thread
     except Exception as error:  # noqa: BLE001 - alerting must carry on
         logger.warning("alert not recorded: %s", type(error).__name__)
