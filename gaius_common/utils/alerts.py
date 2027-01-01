@@ -15,7 +15,8 @@ import threading
 logger = logging.getLogger("gaius.alerts")
 
 RECORD_TASK = "domain.record_alert"
-RECORD_QUEUE = "domain"
+# Its own queue and worker, apart from the domain service's other work.
+RECORD_QUEUE = "alerts-domain"
 MAX_LENGTH = 4000
 # Publishes in flight at once. Past this the broker is stuck, and records are dropped.
 _in_flight = threading.BoundedSemaphore(50)
