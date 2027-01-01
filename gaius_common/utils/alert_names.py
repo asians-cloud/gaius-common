@@ -115,6 +115,8 @@ class AlertName(str, Enum):
     VIGIL_L7_RULE = "vigil.l7_rule"
     VIGIL_SURGE = "vigil.surge"
     VIGIL_INFRA_CHANGE = "vigil.infra_change"
+    VIGIL_FLEET_REPORT = "vigil.fleet_report"
+    VIGIL_SEO_BLOCK = "vigil.seo_block"
 
     # Edge nodes and Kong, through domain's HTTP ingest
     CROWDSEC_BAN = "crowdsec.ban"
@@ -541,6 +543,18 @@ SPECS = {
         "info",
         "sa_operations",
         "Check the change was expected.",
+    ),
+    N.VIGIL_FLEET_REPORT: AlertSpec(
+        "Fleet latency report",
+        "info",
+        "sa_operations",
+        "Nothing to do.",
+    ),
+    N.VIGIL_SEO_BLOCK: AlertSpec(
+        "SEO scraper sweep",
+        "info",
+        "crowdsec_bans",
+        "Nothing to do.",
     ),
     N.CROWDSEC_BAN: AlertSpec("IP banned", "info", "crowdsec_bans", _NOTHING),
     N.CROWDSEC_UNBAN: AlertSpec("IP unbanned", "info", "crowdsec_bans", _NOTHING),
