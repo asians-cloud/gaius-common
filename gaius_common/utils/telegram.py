@@ -15,8 +15,10 @@ only the destination moved.
 """
 
 import asyncio
+import html
 import logging
 import os
+import re
 import threading
 import time
 import traceback
@@ -229,106 +231,110 @@ def _send_once(bot, chat_id, message, parse_mode, disable_web_page_preview, time
     asyncio.run(_send())
 
 
-# --- Long-message splitting (used by gaius-domain traffic alerts) -----------
+# --- Long messages and formatting Telegram rejects -----------------------
+
+# A little under Telegram's limit, which leaves room for the note on a cut one.
+_PART_LENGTH = MAX_MESSAGE_LENGTH - 96
+_MAX_PARTS = max(2, int(os.environ.get("NOTIFICATION_MAX_PARTS", "5") or 5))
+_CUT_NOTE = "\n\n… cut here, the rest is in the console"
+_PIECE = 500
+
+# The tags Telegram knows. Anything else in angle brackets is just text.
+_TAG = re.compile(
+    r"<(/?)(b|strong|i|em|u|ins|s|strike|del|code|pre|a|span|tg-spoiler|tg-emoji|blockquote)"
+    r"(?:\s[^<>]*)?>",
+    re.IGNORECASE,
+)
+_ENTITY = re.compile(r"&(?:[a-zA-Z]{2,8}|#\d{1,7}|#x[0-9a-fA-F]{1,6});")
+_LINK = re.compile(
+    r"""<a\s[^<>]*?href=["']([^"']*)["'][^<>]*>(.*?)</a>""", re.IGNORECASE | re.DOTALL
+)
 
 
-def _split_message(notify_message):
-    """Split a long message into chunks under MAX_MESSAGE_LENGTH, preferring
-    to break on newlines, then sentence boundaries, then a hard cut."""
-    msg = notify_message
-    sub_msgs = []
-    while len(msg):
-        split_point = msg[:MAX_MESSAGE_LENGTH].rfind("\n")
-        if split_point != -1:
-            sub_msgs.append(msg[:split_point])
-            msg = msg[split_point + 1 :]
-        else:
-            split_point = msg[:MAX_MESSAGE_LENGTH].rfind(". ")
-            if split_point != -1:
-                sub_msgs.append(msg[: split_point + 1])
-                msg = msg[split_point + 2 :]
-            else:
-                sub_msgs.append(msg[:MAX_MESSAGE_LENGTH])
-                msg = msg[MAX_MESSAGE_LENGTH:]
-    return sub_msgs
+def _length(text):
+    """As Telegram counts it: in UTF-16 units."""
+    return len(text) + sum(1 for char in text if ord(char) > 0xFFFF)
+
+
+def _units(text, html_mode):
+    """``text`` in pieces that may be separated: (piece, tag or None)."""
+    pattern = "(%s|%s)" % (_TAG.pattern, _ENTITY.pattern)
+    # Groups inside the pattern would be returned too, so walk the matches.
+    position = 0
+    matches = re.finditer(pattern, text, re.IGNORECASE) if html_mode else ()
+    for match in [*matches, None]:
+        end = match.start() if match else len(text)
+        for word in re.split(r"(?<=[ \n])", text[position:end]):
+            for start in range(0, len(word), _PIECE):
+                yield word[start : start + _PIECE], None
+        if match:
+            yield match.group(0), _TAG.fullmatch(match.group(0))
+            position = match.end()
+
+
+def _closers(stack):
+    return "".join("</%s>" % name for name, _ in reversed(stack))
+
+
+def split_message(message, parse_mode=None, limit=_PART_LENGTH, max_parts=_MAX_PARTS):
+    """``message`` as parts Telegram takes, broken at line ends where possible.
+
+    In HTML no tag or entity is broken, and what is open where a part ends is
+    closed there and opened again in the next. Past ``max_parts`` the middle is
+    left out, as both ends of a traceback matter.
+    """
+    if _length(message) <= limit:
+        return [message]
+    html_mode = str(parse_mode or "").upper() == "HTML"
+    parts = []
+    # The part being built: (piece, tags open after it).
+    current, opened, size, stack = [], "", 0, ()
+    for piece, tag in _units(message, html_mode):
+        after = stack
+        if tag:
+            name = tag.group(2).lower()
+            if not tag.group(1):
+                after = (*stack, (name, piece))
+            elif stack and stack[-1][0] == name:
+                after = stack[:-1]
+        while current and size + _length(piece) + len(_closers(after)) > limit:
+            # At the last line end, unless that would leave the part nearly empty.
+            cut, seen = len(current), 0
+            for index, (done, _) in enumerate(current):
+                seen += _length(done)
+                if done.endswith("\n") and seen >= limit // 2:
+                    cut = index + 1
+            open_here = current[cut - 1][1]
+            parts.append(opened + "".join(done for done, _ in current[:cut]) + _closers(open_here))
+            current = current[cut:]
+            opened = "".join(raw for _, raw in open_here)
+            size = _length(opened) + sum(_length(done) for done, _ in current)
+        current.append((piece, after))
+        size += _length(piece)
+        stack = after
+    if current:
+        parts.append(opened + "".join(done for done, _ in current) + _closers(stack))
+    if len(parts) > max_parts:
+        parts = parts[: max_parts - 1] + parts[-1:]
+        parts[-2] += _CUT_NOTE
+    return parts
+
+
+def plain_text(message, parse_mode):
+    """``message`` as it should read once Telegram has refused its formatting."""
+    mode = str(parse_mode or "").upper()
+    if mode == "HTML":
+        message = _LINK.sub(r"\2 (\1)", message)
+        return html.unescape(_TAG.sub("", message))
+    if mode.startswith("MARKDOWN"):
+        return re.sub(r"\\([_*\[\]()~`>#+\-=|{}.!\\])", r"\1", message)
+    return message
 
 
 def send_long_message_as_reply(bot, notify_message, chat_id, parse_mode, alert=None):
-    record_alert(notify_message, topic=chat_id, **(alert or {}))
-    # chat_id may be a Topic address ("<group>_<thread>"); split it so the first
-    # message lands in the right forum topic. Follow-up chunks are replies and
-    # inherit the thread automatically.
-    parsed_chat_id, message_thread_id = _parse_chat_id(chat_id)
-    thread_kwargs = {}
-    if message_thread_id is not None:
-        thread_kwargs["message_thread_id"] = message_thread_id
-
-    if int(telegram.__version__.split(".")[0]) < 20:
-        # python-telegram-bot v13 (sync) path.
-        if len(notify_message) > MAX_MESSAGE_LENGTH:
-            sub_msgs = _split_message(notify_message)
-            message = bot.send_message(
-                chat_id=parsed_chat_id,
-                text=sub_msgs[0],
-                parse_mode=parse_mode,
-                disable_web_page_preview=True,
-                timeout=35,
-                **thread_kwargs,
-            ).result()
-            for send_msg in sub_msgs[1:]:
-                try:
-                    message.reply_html(send_msg)
-                except Exception:
-                    import time
-
-                    time.sleep(15)
-        else:
-            bot.send_message(
-                chat_id=parsed_chat_id,
-                text=notify_message,
-                parse_mode=parse_mode,
-                disable_web_page_preview=True,
-                timeout=35,
-                **thread_kwargs,
-            ).result()
-        return
-
-    # python-telegram-bot v20+ (async) path. send_message/reply_html are
-    # coroutines and the bot must be initialized, so drive them inside
-    # ``async with bot:``. disable_web_page_preview/timeout were removed.
-    from telegram import LinkPreviewOptions
-
-    async def _run():
-        no_preview = LinkPreviewOptions(is_disabled=True)
-        async with bot:
-            if len(notify_message) > MAX_MESSAGE_LENGTH:
-                sub_msgs = _split_message(notify_message)
-                message = await bot.send_message(
-                    chat_id=parsed_chat_id,
-                    text=sub_msgs[0],
-                    parse_mode=parse_mode,
-                    link_preview_options=no_preview,
-                    **thread_kwargs,
-                )
-                for send_msg in sub_msgs[1:]:
-                    try:
-                        await message.reply_html(send_msg)
-                    except Exception:
-                        await asyncio.sleep(15)
-            else:
-                await bot.send_message(
-                    chat_id=parsed_chat_id,
-                    text=notify_message,
-                    parse_mode=parse_mode,
-                    link_preview_options=no_preview,
-                    **thread_kwargs,
-                )
-
-    # Same per-bot serialisation as send_telegram_notification: overlapping
-    # ``async with bot:`` blocks on a shared Bot shut down each other's
-    # HTTPXRequest (see _send_lock_for).
-    with _send_lock_for(bot):
-        asyncio.run(_run())
+    """A long notification. Every send splits one now; kept for its callers."""
+    delivered = _deliver(bot, chat_id, notify_message, parse_mode, True, 35)
+    record_alert(notify_message, topic=chat_id, delivered=delivered, **(alert or {}))
 
 
 # --- Google Chat fallback (silent until a webhook is configured) ------------
@@ -623,16 +629,41 @@ def _deliver(
         _gchat_fallback(message or "")
         return False
 
+    try:
+        parts = split_message(message, parse_mode) if isinstance(message, str) else [message]
+    except Exception:  # noqa: BLE001 - a long message is still worth sending
+        parts = [message]
+    for index, part in enumerate(parts):
+        error = _send_part(
+            bot, chat_id, part, parse_mode, disable_web_page_preview, timeout
+        )
+        if error is None:
+            continue
+        where = (
+            traceback.extract_tb(error.__traceback__)[-1]
+            if error.__traceback__ is not None
+            else "n/a"
+        )
+        unsent = message if index == 0 else "\n".join(parts[index:])
+        _gchat_fallback(
+            f"{unsent}\n\n*Error:*\n{_telegram_error_details(error)}\n\n*File Path:*\n{where}"
+        )
+        return False
+    return True
+
+
+def _send_part(bot, chat_id, message, parse_mode, disable_web_page_preview, timeout):
+    """One Telegram message, retried as needed. None, or the error that stopped it."""
     _throttle(chat_id)
 
     send_lock = _send_lock_for(bot)
     pm = parse_mode
-    last_exc = None
+    last_exc = RuntimeError("no send attempt was made")
     for attempt in range(_THROTTLE_MAX_RETRIES):
         try:
             with send_lock:
                 _send_once(bot, chat_id, message, pm, disable_web_page_preview, timeout)
-            return True
+            return None
         except Exception as exc:
             last_exc = exc
             # 429: Telegram tells us exactly how long to wait — honour it instead
@@ -642,8 +673,9 @@ def _deliver(
                 time.sleep(min(ra + 0.5, _THROTTLE_MAX_BACKOFF))
                 continue
             # A parse-entities error is deterministic — drop parse_mode and retry
-            # once so the text still lands (markup shown literally).
+            # once as plain text, without the markup.
             if pm is not None and _is_parse_entities_error(exc) and attempt < _THROTTLE_MAX_RETRIES - 1:
+                message = plain_text(message, pm)
                 pm = None
                 continue
             # Transient transport failures (connection reset, timeout, httpx
@@ -654,15 +686,7 @@ def _deliver(
                 continue
             break
 
-    where = (
-        traceback.extract_tb(last_exc.__traceback__)[-1]
-        if last_exc is not None and last_exc.__traceback__ is not None
-        else "n/a"
-    )
-    _gchat_fallback(
-        f"{message}\n\n*Error:*\n{_telegram_error_details(last_exc)}\n\n*File Path:*\n{where}"
-    )
-    return False
+    return last_exc
 
 
 # --- Logging handler: routes errors to the right notification topic ---------

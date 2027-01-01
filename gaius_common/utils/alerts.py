@@ -8,6 +8,7 @@ dropped.
 New call sites use :func:`send_alert` with a name from :mod:`.alert_names`.
 """
 
+import html
 import json
 import logging
 import os
@@ -31,7 +32,9 @@ logger = logging.getLogger("gaius.alerts")
 RECORD_TASK = "domain.record_alert"
 # Its own queue and worker, apart from the domain service's other work.
 RECORD_QUEUE = "alerts-domain"
-MAX_LENGTH = 4000
+MAX_LENGTH = 32000
+# Values of one kind, and metrics, written into a message.
+_SHOWN = 20
 # Publishes in flight at once. Past this the broker is stuck, and records are dropped.
 _in_flight = threading.BoundedSemaphore(50)
 
@@ -123,6 +126,46 @@ def alert_fields(
         return {"name": str(getattr(name, "value", name))}
 
 
+def _html_of(name, content, fields):
+    """The Telegram message for an alert. ``content`` and the values are plain text."""
+
+    def safe(value):
+        return html.escape(str(value), quote=False)
+
+    title = fields.get("title") or fields["name"]
+    if fields.get("resolved"):
+        title = "Resolved: " + title
+    lines = [f"<b>{safe(title)}</b>", safe(content)]
+    about = []
+    for key, label in (
+        ("cname", "CNAME"),
+        ("domain", "Domain"),
+        ("cluster", "Cluster"),
+        ("node", "Node"),
+    ):
+        values = fields.get(key, [])
+        if values:
+            more = f" (+{len(values) - _SHOWN} more)" if len(values) > _SHOWN else ""
+            about.append(f"{label}: {safe(', '.join(values[:_SHOWN]))}{more}")
+    for row in fields.get("metrics", [])[:_SHOWN]:
+        if not isinstance(row, dict):
+            continue
+        unit = row.get("unit") or ""
+        text = " ".join(
+            str(part)
+            for part in (row.get("metric"), row.get("value"), unit)
+            if part not in (None, "")
+        )
+        if row.get("threshold") not in (None, ""):
+            limit = " ".join(str(part) for part in (row["threshold"], unit) if part != "")
+            text = f"{text} (threshold {limit})".strip()
+        if text:
+            about.append(safe(text))
+    if about:
+        lines += ["", *about]
+    return "\n".join(lines)
+
+
 def send_alert(
     name,
     content,
@@ -136,16 +179,15 @@ def send_alert(
     details=None,
     bot=None,
     chat_id=None,
-    parse_mode=None,
     disable_web_page_preview=False,
     timeout=None,
-    long=False,
 ):
-    """Send ``content`` to Telegram and record it under ``name``.
+    """Send an alert to Telegram and record it under ``name``.
 
-    It goes to the name's topic unless ``chat_id`` says otherwise. ``long`` sends
-    a long text as a message and replies to it. The other arguments are those of
-    :func:`alert_fields` and ``send_telegram_notification``.
+    ``content`` is plain text: no markup, nothing to escape. The title, what the
+    alert is about and its metrics are added here; ``details`` is only recorded.
+    It goes to the name's topic unless ``chat_id`` says otherwise. The other
+    arguments are those of :func:`alert_fields`. True if Telegram took it.
     """
     # Imported here: telegram imports this module.
     from gaius_common.utils import telegram
@@ -160,22 +202,16 @@ def send_alert(
         resolved=resolved,
         details=details,
     )
-    if chat_id is None:
-        chat_id = telegram.topic_of(name)
-    if long:
-        telegram.send_long_message_as_reply(
-            bot or telegram.bot_for(chat_id),
-            content,
-            chat_id,
-            parse_mode,
-            alert=fields,
-        )
-        return True
+    try:
+        message = _html_of(name, content, fields)
+    except Exception as error:  # noqa: BLE001 - the content still goes out
+        logger.warning("alert sent unformatted: %s", type(error).__name__)
+        message = html.escape(str(content), quote=False)
     return telegram.send_telegram_notification(
         bot,
-        chat_id,
-        content,
-        parse_mode,
+        telegram.topic_of(name) if chat_id is None else chat_id,
+        message,
+        "HTML",
         disable_web_page_preview,
         timeout,
         alert=fields,
